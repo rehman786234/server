@@ -9,6 +9,7 @@ ALTER TABLE videos
   ADD COLUMN IF NOT EXISTS views       INT NOT NULL DEFAULT 0,
   ADD COLUMN IF NOT EXISTS video_quality VARCHAR(40) NOT NULL DEFAULT 'Original',
   ADD COLUMN IF NOT EXISTS qualities   JSONB NOT NULL DEFAULT '[]'::jsonb,
+  ADD COLUMN IF NOT EXISTS caption_url TEXT,
   ADD COLUMN IF NOT EXISTS updated_at  TIMESTAMP DEFAULT NOW();
 UPDATE videos
 SET qualities = jsonb_build_array(jsonb_build_object(

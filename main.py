@@ -8,7 +8,7 @@ import sys
 
 from config import Config
 from database import init_connection_pool, close_all_connections, health_check
-from routes import ensure_db_indexes, router
+from routes import ensure_db_indexes, get_site_settings, router
 from init_db import init_database
 
 # Configure logging
@@ -71,11 +71,46 @@ app = FastAPI(
 # Add CORS middleware
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=['*'],
+    allow_origins=Config.ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def enforce_maintenance_mode(request: Request, call_next):
+    path = request.url.path
+    allowed_paths = {"/", "/health", "/login", "/site-status"}
+    if (request.method == "OPTIONS" or path in allowed_paths
+            or path == "/admin" or path.startswith("/admin/")):
+        return await call_next(request)
+
+    try:
+        site = get_site_settings()
+    except Exception:
+        logger.exception("Could not read site settings while checking maintenance mode")
+        return JSONResponse(
+            status_code=503,
+            content={
+                "detail": "The service is temporarily unavailable. Please try again shortly.",
+                "code": "SITE_STATUS_UNAVAILABLE",
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    if site["maintenance_enabled"]:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "detail": site["maintenance_message"] or "We are performing scheduled maintenance. Please check back soon.",
+                "code": "SITE_MAINTENANCE",
+                "maintenance": True,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+    return await call_next(request)
+
 
 # Include routes
 app.include_router(router)
