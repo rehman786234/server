@@ -1064,6 +1064,7 @@ async def profile_password(p: PasswordChangeIn, request: Request, actor: dict = 
 # =====================================================================
 UPLOAD_PURPOSES = {
     "long_video": {"account": "videos", "folder": "videos", "type": "video", "formats": "mp4,mov,webm,mkv,avi", "admin": False},
+    "video_caption": {"account": "media", "folder": "video_captions", "type": "raw", "formats": "vtt", "admin": False},
     "avatar":   {"account": "media", "folder": "profiles", "type": "image", "formats": "jpg,jpeg,png,webp", "admin": False},
     "channel":  {"account": "media", "folder": "channels", "type": "image", "formats": "jpg,jpeg,png,webp", "admin": False},
     "banner":   {"account": "media", "folder": "banners",  "type": "image", "formats": "jpg,jpeg,png,webp", "admin": False},
@@ -1315,6 +1316,7 @@ async def api_analytics(api_key: str = Header(...)):
 # =====================================================================
 @router.get("/videos")
 def get_videos(limit: int = 50, offset: int = 0, video_type: Optional[str] = None,
+               shuffle_seed: Optional[str] = None,
                response: Response = None):
     """Page through free public videos; no login needed."""
     if response is not None:
@@ -1323,12 +1325,18 @@ def get_videos(limit: int = 50, offset: int = 0, video_type: Optional[str] = Non
         raise HTTPException(400, "Video type must be short or long")
     limit = max(1, min(limit, 100))
     offset = max(0, offset)
-    ckey = f"videos:free:v2:{video_type or 'all'}:{limit}:{offset}"
+    shuffle_seed = (shuffle_seed or "").strip()[:64]
+    ckey = f"videos:free:v3:{video_type or 'all'}:{limit}:{offset}:{shuffle_seed or 'newest'}"
     try:
         video_type_clause = "AND v.video_type = %s" if video_type else ""
-        params = [limit, offset]
+        order_clause = "ORDER BY v.uploaded_at DESC, v.id DESC"
+        params = []
         if video_type:
-            params.insert(0, video_type)
+            params.append(video_type)
+        if shuffle_seed:
+            order_clause = "ORDER BY md5(COALESCE(v.viewkey, '') || %s), v.id"
+            params.append(shuffle_seed)
+        params.extend([limit, offset])
 
         def load_videos():
             rows = execute_query(f"""
@@ -1344,7 +1352,7 @@ def get_videos(limit: int = 50, offset: int = 0, video_type: Optional[str] = Non
                   AND COALESCE(u.account_status, 'active') = 'active'
                   AND COALESCE(c.moderation_status, 'active') = 'active'
                   {video_type_clause}
-                ORDER BY v.uploaded_at DESC, v.id DESC
+                {order_clause}
                 LIMIT %s OFFSET %s
             """, tuple(params), fetch=True) or []
             for row in rows:
@@ -1435,6 +1443,7 @@ async def upload_video(video: Video, api_key: str = Header(...)):
         raise HTTPException(400, "Short videos must be between 1 and 180 seconds")
     if video.video_type == "short" and (video.file_size or 0) > 100 * 1024 * 1024:
         raise HTTPException(400, "Short videos cannot exceed 100 MB")
+    _check_url(video.caption_url, "caption file URL")
     if video.video_type == "short":
         _check_short_sources(video.qualities)
         _check_short_cloudinary_url(video.thumbnail, "image", "Short thumbnail")
@@ -1442,12 +1451,12 @@ async def upload_video(video: Video, api_key: str = Header(...)):
     viewkey = secrets.token_hex(6)
     try:
         result = get_one("""
-            INSERT INTO videos (title, viewkey, thumbnail, category, is_premium,
+            INSERT INTO videos (title, viewkey, thumbnail, caption_url, category, is_premium,
                                 user_id, video_type, duration, file_size, qualities)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
-            RETURNING id, title, viewkey, thumbnail, category, is_premium,
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+            RETURNING id, title, viewkey, thumbnail, caption_url, category, is_premium,
                       video_type, duration, file_size, qualities, uploaded_at
-        """, (video.title, viewkey, video.thumbnail,
+        """, (video.title, viewkey, video.thumbnail, video.caption_url,
               video.category, video.is_premium, user_data.get('user_id'),
               video.video_type, video.duration or 0, video.file_size or 0,
               qualities_json))
@@ -1515,6 +1524,7 @@ def get_video_by_key(viewkey: str, actor: dict = Depends(get_actor)):
             row["stream_link"] = ""
             row.pop("stream_url", None)
             row["qualities"] = []
+            row["caption_url"] = ""
             row["locked"] = True
         else:
             row["locked"] = False
@@ -1571,6 +1581,7 @@ PLAYLIST_SELECT = """
                        'video_id', v.video_id, 'viewkey', v.viewkey, 'stream_url', v.stream_url,
                        'video_title', v.video_title, 'video_thumbnail', v.video_thumbnail,
                        'video_duration', v.video_duration,
+                       'caption_url', actual.caption_url,
                        'video_quality', COALESCE(NULLIF(actual.qualities->0->>'label', ''), NULLIF(actual.video_quality, ''), v.video_quality, 'Original'),
                        'qualities', COALESCE(actual.qualities, '[]'::jsonb),
                        'is_premium', COALESCE(actual.is_premium, false),
@@ -1603,6 +1614,7 @@ def _lock_playlist(p: dict, actor: dict) -> dict:
             video["stream_url"] = ""
             video["stream_link"] = ""
             video["qualities"] = []
+            video["caption_url"] = ""
         video.pop("user_id", None)
         videos.append(video)
     p["videos"] = videos
@@ -1825,6 +1837,7 @@ def get_ads():
 class StudioVideoIn(BaseModel):
     title: str
     thumbnail: Optional[str] = ""
+    caption_url: Optional[str] = None
     category: Optional[str] = "Uncategorized"
     description: Optional[str] = ""
     visibility: Optional[str] = "public"
@@ -1838,6 +1851,7 @@ class StudioVideoIn(BaseModel):
 class StudioVideoEdit(BaseModel):
     title: Optional[str] = None
     thumbnail: Optional[str] = None
+    caption_url: Optional[str] = None
     category: Optional[str] = None
     description: Optional[str] = None
     visibility: Optional[str] = None
@@ -1860,23 +1874,55 @@ def _studio_user(actor: dict):
 
 
 @router.get("/studio/my_videos")
-def studio_my_videos(limit: int = 50, offset: int = 0,
+def studio_my_videos(limit: int = 50, offset: int = 0, q: str = "",
+                     video_type: str = "all", access: str = "all",
+                     visibility: str = "all", sort: str = "newest",
                      actor: dict = Depends(get_actor)):
     u = _studio_user(actor)
     limit = max(1, min(limit, 100))
     offset = max(0, offset)
-    rows = execute_query("""
-        SELECT id, title, viewkey, stream_link, thumbnail, category, is_premium, video_type, uploaded_at,
+    q = (q or "").strip()[:200]
+    if video_type not in ("all", "longs", "shorts"):
+        raise HTTPException(400, "Video format filter is invalid")
+    if access not in ("all", "free", "premium"):
+        raise HTTPException(400, "Video access filter is invalid")
+    if visibility not in ("all", "public", "unlisted", "private"):
+        raise HTTPException(400, "Video visibility filter is invalid")
+    order_by = {
+        "newest": "uploaded_at DESC, id DESC",
+        "oldest": "uploaded_at ASC, id ASC",
+        "views": "views DESC, uploaded_at DESC, id DESC",
+    }.get(sort)
+    if not order_by:
+        raise HTTPException(400, "Video sort order is invalid")
+
+    conditions = ["user_id = %s"]
+    params = [u["user_id"]]
+    if q:
+        conditions.append("(title ILIKE %s OR category ILIKE %s)")
+        search = f"%{q}%"
+        params.extend((search, search))
+    if video_type != "all":
+        conditions.append("video_type = %s")
+        params.append("short" if video_type == "shorts" else "long")
+    if access != "all":
+        conditions.append("is_premium = %s")
+        params.append(access == "premium")
+    if visibility != "all":
+        conditions.append("visibility = %s")
+        params.append(visibility)
+    where_sql = " AND ".join(conditions)
+    count = get_one(f"SELECT COUNT(*) AS total FROM videos WHERE {where_sql}", tuple(params))
+    rows = execute_query(f"""
+        SELECT id, title, viewkey, stream_link, thumbnail, caption_url, category, is_premium, video_type, uploaded_at,
                description, visibility, duration, file_size,
                COALESCE(NULLIF(qualities->0->>'label', ''), NULLIF(video_quality, ''), 'Original') AS video_quality,
-               views, updated_at, qualities,
-               (SELECT COUNT(*) FROM videos WHERE user_id=%s) AS total_count
-        FROM videos WHERE user_id=%s
-        ORDER BY uploaded_at DESC, id DESC LIMIT %s OFFSET %s
-    """, (u["user_id"], u["user_id"], limit + 1, offset), fetch=True) or []
-    total = rows[0]["total_count"] if rows else 0
+               views, updated_at, qualities
+        FROM videos WHERE {where_sql}
+        ORDER BY {order_by} LIMIT %s OFFSET %s
+    """, (*params, limit + 1, offset), fetch=True) or []
+    total = count["total"] if count else 0
     for row in rows:
-        row.pop("total_count", None)
         _with_default_source(row)
     return {
         "success": True,
@@ -1910,6 +1956,7 @@ def studio_create_video(
     if v.video_type == "short" and (v.file_size or 0) > 100 * 1024 * 1024:
         raise HTTPException(400, "Short videos cannot exceed 100 MB")
     _check_url(v.thumbnail, "thumbnail link")
+    _check_url(v.caption_url, "caption file URL")
     qualities_json = _quality_sources_json(v.qualities)
     if v.video_type == "short":
         _check_short_sources(v.qualities)
@@ -1917,11 +1964,11 @@ def studio_create_video(
     viewkey = secrets.token_hex(6)
     try:
         row = get_one("""
-            INSERT INTO videos (title, stream_link, video_quality, viewkey, thumbnail, category, is_premium,
+            INSERT INTO videos (title, stream_link, video_quality, viewkey, thumbnail, caption_url, category, is_premium,
                                 user_id, description, visibility, video_type, duration, file_size,
                                 qualities)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb) RETURNING *""",
-            (v.title.strip(), v.qualities[0].url, v.qualities[0].label.strip(), viewkey, v.thumbnail, v.category, v.is_premium,
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb) RETURNING *""",
+            (v.title.strip(), v.qualities[0].url, v.qualities[0].label.strip(), viewkey, v.thumbnail, v.caption_url, v.category, v.is_premium,
              u["user_id"], v.description, v.visibility, v.video_type, v.duration, v.file_size,
              qualities_json))
     except Exception as error:
@@ -1964,6 +2011,7 @@ def studio_edit_video(video_id: int, v: StudioVideoEdit,
             _check_short_sources(sources)
             _check_short_cloudinary_url(existing.get("thumbnail"), "image", "Short thumbnail")
     _check_url(v.thumbnail, "thumbnail link")
+    _check_url(v.caption_url, "caption file URL")
     fields = v.model_dump(exclude_none=True, exclude={"qualities"})
     if v.qualities is not None:
         fields["qualities"] = v.qualities
@@ -2000,13 +2048,14 @@ def studio_edit_video(video_id: int, v: StudioVideoEdit,
 def studio_delete_video(video_id: int, actor: dict = Depends(get_actor)):
     u = _studio_user(actor)
     row = get_one(
-        "SELECT id, qualities, thumbnail FROM videos WHERE id=%s AND user_id=%s",
+        "SELECT id, qualities, thumbnail, caption_url FROM videos WHERE id=%s AND user_id=%s",
         (video_id, u["user_id"]),
     )
     if not row:
         raise HTTPException(404, "Video not found")
     deleted_assets = _delete_creator_cloudinary_assets(
-        [s.get("url") for s in (row.get("qualities") or [])] + [row.get("thumbnail")]
+        [s.get("url") for s in (row.get("qualities") or [])]
+        + [row.get("thumbnail"), row.get("caption_url")]
     )
     removed = get_one(
         "DELETE FROM videos WHERE id=%s AND user_id=%s RETURNING id",
@@ -3362,10 +3411,11 @@ def search_suggestions(
 
 
 @router.get("/videos/{viewkey}/related")
-def related_videos(viewkey: str, limit: int = 12,
+def related_videos(viewkey: str, limit: int = 12, offset: int = 0,
                    actor: dict = Depends(get_actor)):
     limit = max(1, min(limit, 30))
-    ckey = f"related:{viewkey}:{limit}:{int(bool(actor['is_premium']))}"
+    offset = max(0, offset)
+    ckey = f"related:v2:{viewkey}:{limit}:{offset}:{int(bool(actor['is_premium']))}"
     cached = cache_get(ckey)
     if cached is not None:
         return cached
@@ -3386,8 +3436,6 @@ def related_videos(viewkey: str, limit: int = 12,
                    + LEAST(COALESCE(v.views,0) / 200.0, 5) AS score
             FROM videos v
             WHERE v.id <> %s AND v.visibility = 'public'
-              AND NOT EXISTS (SELECT 1 FROM playlist_items pi WHERE pi.video_id = v.id)
-              AND NOT EXISTS (SELECT 1 FROM videos_of_playlist vp WHERE vp.viewkey = v.viewkey)
               AND COALESCE((SELECT u.account_status FROM mydata u WHERE u.id = v.user_id), 'active') = 'active'
               AND COALESCE((SELECT c.moderation_status FROM channels c WHERE c.user_id = v.user_id), 'active') = 'active'
               AND (%s::boolean OR v.is_premium = false)
@@ -3404,11 +3452,11 @@ def related_videos(viewkey: str, limit: int = 12,
         JOIN videos v        ON v.id = s.id
         LEFT JOIN channels c ON c.user_id = v.user_id
         LEFT JOIN mydata u   ON u.id = v.user_id
-        ORDER BY s.score DESC, v.views DESC, v.uploaded_at DESC
-        LIMIT %s
+        ORDER BY s.score DESC, v.views DESC, v.uploaded_at DESC, v.id DESC
+        LIMIT %s OFFSET %s
     """, (v["id"], v["category"], v["category"], v["user_id"], v["id"],
-          actor["is_premium"] or False, limit), fetch=True) or []
-    payload = {"success": True, "videos": rows}
+          actor["is_premium"] or False, limit + 1, offset), fetch=True) or []
+    payload = {"success": True, "videos": rows[:limit], "has_more": len(rows) > limit}
     cache_set(ckey, payload, TTL_RELATED)
     return payload
 
@@ -3516,7 +3564,7 @@ def playlist_detail(pl_id: int, actor: dict = Depends(get_actor)):
     playlist_locked = bool(pl.get("is_premium") and not (actor["is_premium"] or owner))
     items = execute_query("""
         SELECT pi.id AS item_id, pi.position,
-               v.id AS video_id, v.title, v.viewkey, v.thumbnail, v.category,
+               v.id AS video_id, v.title, v.viewkey, v.thumbnail, v.category, v.caption_url,
                v.is_premium, v.views, v.duration, v.uploaded_at, v.visibility,
                v.user_id,
                COALESCE(NULLIF(v.qualities->0->>'url', ''), NULLIF(v.stream_link, ''), '') AS stream_link,
@@ -3541,6 +3589,7 @@ def playlist_detail(pl_id: int, actor: dict = Depends(get_actor)):
         if it["locked"]:
             it["stream_link"] = ""
             it["qualities"] = []
+            it["caption_url"] = ""
         it.pop("user_id", None)
 
     pl["is_owner"] = bool(owner)
@@ -4987,7 +5036,7 @@ async def admin_delete_channel(user_id: int, actor: dict = Depends(get_actor)):
     if not channel:
         raise HTTPException(404, "Channel not found")
     videos = execute_query(
-        "SELECT qualities, thumbnail FROM videos WHERE user_id = %s",
+        "SELECT qualities, thumbnail, caption_url FROM videos WHERE user_id = %s",
         (user_id,),
         fetch=True,
     ) or []
@@ -4997,6 +5046,7 @@ async def admin_delete_channel(user_id: int, actor: dict = Depends(get_actor)):
         for url in (
             *[s.get("url") for s in (video.get("qualities") or [])],
             video.get("thumbnail"),
+            video.get("caption_url"),
         )
     ]
     media_urls.extend((channel.get("avatar_url"), channel.get("banner_url")))
